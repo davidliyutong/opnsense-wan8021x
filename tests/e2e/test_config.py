@@ -88,6 +88,21 @@ def test_password_not_in_search_or_model(plugin):
     assert found == []
 
 
+def test_watchdog_validation(plugin):
+    """Watchdog target accepts a single IPv4/IPv6 (or empty); timeout stays within bounds."""
+    for bad in ("not-an-ip", "1.1.1.1/24", "any"):
+        r = plugin.add(watchdog_target=bad)
+        assert r["result"] == "failed", bad
+        assert "supplicant.watchdog_target" in r["validations"], r
+    for bad in ("5", "90000"):
+        r = plugin.add(watchdog_target="1.1.1.1", watchdog_timeout=bad)
+        assert r["result"] == "failed", bad
+        assert "supplicant.watchdog_timeout" in r["validations"], r
+    plugin.configure(watchdog_target="172.31.0.1", watchdog_timeout="3600")
+    cfg = vm_sh("cat /var/etc/wan8021x/supplicants.json")
+    assert '"watchdog_target": "172.31.0.1"' in cfg and '"watchdog_timeout": 3600' in cfg, cfg
+
+
 def test_hooks_are_callable():
     """Every function the plugin registers with core runs without a fatal error (core swallows
     them at runtime, e.g. a helper that no longer exists in this OPNsense release)."""

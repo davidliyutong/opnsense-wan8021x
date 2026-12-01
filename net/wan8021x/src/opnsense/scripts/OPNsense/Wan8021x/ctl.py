@@ -28,6 +28,7 @@
     --------------------------------------------------------------------------------------
     ctl.py supplicants              JSON status of all supplicants
     ctl.py reauthenticate <if>      restart authentication on an interface (e.g. wan)
+    ctl.py ping                     check that the supervisor event loop responds
 """
 
 import json
@@ -89,11 +90,23 @@ def reauthenticate(interface):
     return 1
 
 
+def ping():
+    try:
+        reply = CtrlClient(DAEMON_CTRL).command('PING', timeout=3).strip()
+        print(reply)
+        return 0 if reply == 'PONG' else 1
+    except OSError as e:
+        print('failed: %s' % e)
+        return 1
+
+
 if __name__ == '__main__':
     if len(sys.argv) >= 2 and sys.argv[1] == 'supplicants':
         supplicants()
     elif len(sys.argv) >= 3 and sys.argv[1] == 'reauthenticate':
         sys.exit(reauthenticate(sys.argv[2]))
+    elif len(sys.argv) >= 2 and sys.argv[1] == 'ping':
+        sys.exit(ping())
     else:
         print(__doc__.split('-' * 86)[1].strip())
         sys.exit(64)

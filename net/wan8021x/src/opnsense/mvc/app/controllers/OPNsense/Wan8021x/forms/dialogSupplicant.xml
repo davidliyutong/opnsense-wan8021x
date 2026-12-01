@@ -81,6 +81,28 @@
     </field>
     <field>
         <type>header</type>
+        <label>Watchdog</label>
+    </field>
+    <field>
+        <id>supplicant.watchdog_target</id>
+        <label>Ping target IP</label>
+        <type>text</type>
+        <help>Optional remote IPv4 or IPv6 address to ping periodically. Leave empty to disable the connectivity watchdog.</help>
+        <grid_view>
+            <visible>false</visible>
+        </grid_view>
+    </field>
+    <field>
+        <id>supplicant.watchdog_timeout</id>
+        <label>Watchdog timeout (seconds)</label>
+        <type>text</type>
+        <help>Re-authenticate automatically if the ping target cannot be reached for this long (default 3600 seconds / 1 hour).</help>
+        <grid_view>
+            <visible>false</visible>
+        </grid_view>
+    </field>
+    <field>
+        <type>header</type>
         <label>Link</label>
         <advanced>true</advanced>
     </field>

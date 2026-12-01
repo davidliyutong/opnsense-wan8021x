@@ -82,6 +82,27 @@ class CtrlClient:
             raise
         self.sock, self.local, self.attached = sock, local, False
 
+    def request(self, cmd):
+        """Send one command without blocking; caller selects on the returned socket."""
+        sock, local = self._open(0)
+        try:
+            sock.send(cmd.encode())
+        except OSError:
+            sock.close()
+            os.unlink(local)
+            raise
+        return sock, local
+
+    @staticmethod
+    def close_request(sock, local):
+        if sock is not None:
+            sock.close()
+        if local:
+            try:
+                os.unlink(local)
+            except FileNotFoundError:
+                pass
+
     def command(self, cmd, timeout=3):
         """Send one command on a separate socket, so replies never mix with events."""
         sock, local = self._open(timeout)

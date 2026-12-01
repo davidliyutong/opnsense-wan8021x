@@ -42,6 +42,7 @@
     the same path.
 """
 
+import ipaddress
 import json
 import os
 import re
@@ -51,6 +52,7 @@ import socket
 import subprocess
 import sys
 import syslog
+import threading
 import time
 
 # nothing may be written next to the packaged files, it would survive package removal
@@ -58,6 +60,8 @@ sys.dont_write_bytecode = True
 from wan8021x_lib import CTRL_DIR, DAEMON_SOCK, INDEX_FILE, STATUS_FILE, CtrlClient, parse_status  # noqa: E402
 
 WPA_SUPPLICANT = '/usr/local/sbin/wpa_supplicant'
+IFCONFIG = '/sbin/ifconfig'
+PING = '/sbin/ping'
 DHCP_REFRESH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'refresh_dhcp.php')
 DHCP_TIMEOUT = 30
 DHCP_INTERVAL = 30
@@ -68,6 +72,20 @@ ATTACH_TIMEOUT = 2
 # answering on its control interface for HUNG_TIMEOUT is killed and restarted.
 CTRL_TIMEOUT = 1
 HUNG_TIMEOUT = 10
+# Periodic non-blocking STATUS probes catch a supplicant that hangs after
+# authenticating and synchronize missed EAP state transitions.
+PROBE_INTERVAL = 15
+PROBE_TIMEOUT = 2
+PROBE_FAILURES = 2
+# Bounded ifconfig queries reconcile link state and IP addresses when route -n monitor
+# hangs or drops routing socket events.
+LINK_QUERY_TIMEOUT = 2
+LINK_CHECK_INTERVAL = 15
+MONITOR_GRACE = 2
+# Connectivity watchdog: periodically ping a configured target IP and re-authenticate
+# if no reply arrives for watchdog_timeout seconds (default 3600).
+WATCHDOG_PING_INTERVAL = 60
+WATCHDOG_PING_TIMEOUT = 5
 # After an EAPOL-Start, start over when the exchange has not begun (lost Start, common at
 # link up) or not finished (lost frame mid-way) in time, instead of waiting for
 # wpa_supplicant's own 30s startPeriod/authPeriod. Doubled per consecutive attempt up to
@@ -75,10 +93,54 @@ HUNG_TIMEOUT = 10
 EAP_START_TIMEOUT = 10
 EAP_RESULT_TIMEOUT = 20
 EAP_TIMEOUT_SCALE = 6
+# Capped backoff for transient timeout failures (CTRL-EVENT-EAP-TIMEOUT-FAILURE*);
+# permanent credential and certificate errors are not retried here.
+FAILED_RETRY_BASE = 20
+FAILED_RETRY_MAX = 300
+# Abort so FreeBSD daemon(8) restarts us if the shared event loop ever stalls.
+LOOP_WATCHDOG_INTERVAL = 5
+LOOP_WATCHDOG_TIMEOUT = 30
 
 # "add/repl iface iface#2 vtnet1 admin UP oper DOWN mtu 1500"
 IFACE_EVENT = re.compile(r'\biface#\d+\s+(\S+)\s+admin\s+(\S+)\s+oper\s+(\S+)')
 CTRL_EVENT = re.compile(r'^<\d>(\S+)\s*(.*)$')
+
+
+def parse_ifconfig(output):
+    """Return (link_up, ipv4, ipv6) from FreeBSD ifconfig output."""
+    match = re.search(r'^\s*status: (.+)$', output, re.M)
+    link = None if match is None else match.group(1).strip() == 'active'
+    ipv4 = None
+    ipv6 = None
+    for line in output.splitlines():
+        if ipv4 is None:
+            m = re.match(r'^\s*inet (\S+)', line)
+            if m:
+                try:
+                    addr = ipaddress.IPv4Address(m.group(1))
+                except ValueError:
+                    addr = None
+                if addr is not None and not addr.is_link_local and not addr.is_loopback:
+                    ipv4 = str(addr)
+        if ipv6 is None:
+            m = re.match(r'^\s*inet6 (\S+)(.*)$', line)
+            if m and 'tentative' not in m.group(2) and 'duplicated' not in m.group(2):
+                try:
+                    addr = ipaddress.IPv6Address(m.group(1).split('%', 1)[0])
+                except ValueError:
+                    addr = None
+                if addr is not None and not addr.is_link_local and not addr.is_loopback:
+                    ipv6 = str(addr)
+    return link, ipv4, ipv6
+
+
+def _kill_and_wait(proc, timeout=1):
+    proc.kill()
+    try:
+        proc.wait(timeout)
+    except subprocess.TimeoutExpired:
+        return False
+    return True
 
 
 def log(priority, message):
@@ -110,11 +172,28 @@ class Supplicant:
         self.next_reauth = 0
         self.attach_sent = 0
         self.detached_at = None
+        self.probe_sock = None
+        self.probe_local = None
+        self.probe_sent = 0
+        self.next_probe = 0
+        self.probe_failures = 0
         self.reauth_pending = None
         self.kicked_at = 0
         self.eap_started = False
         self.retries = 0
+        self.failure_kind = None
+        self.failed_retries = 0
+        self.next_failed_retry = 0
         self.link = None
+        self.ipv4 = None
+        self.ipv6 = None
+        self.has_ipv4 = bool(entry.get('has_ipv4', False))
+        self.has_ipv6 = bool(entry.get('has_ipv6', False))
+        self.link_proc = None
+        self.link_buf = b''
+        self.link_eof = False
+        self.link_started = 0
+        self.next_link_check = 0
         self.state = 'starting'
         self.last_error = ''
         self.last_event = ''
@@ -125,6 +204,26 @@ class Supplicant:
         self.dhcp_proc = None
         self.dhcp_started = 0
         self.next_dhcp = 0
+        target = (entry.get('watchdog_target') or '').strip()
+        try:
+            self.watchdog_ip = ipaddress.ip_address(target) if target else None
+        except ValueError:
+            log(syslog.LOG_ERR, '%s: ignoring invalid watchdog target %r' % (self.interface, target))
+            self.watchdog_ip = None
+        self.watchdog_target = str(self.watchdog_ip) if self.watchdog_ip is not None else ''
+        try:
+            timeout = int(entry.get('watchdog_timeout') or 0)
+        except (TypeError, ValueError):
+            timeout = 0
+        self.watchdog_timeout = timeout if self.watchdog_target and timeout > 0 else 0
+        self.watchdog_interval = (
+            min(WATCHDOG_PING_INTERVAL, max(5, self.watchdog_timeout // 3))
+            if self.watchdog_timeout > 0 else 0
+        )
+        self.watchdog_proc = None
+        self.watchdog_started = 0
+        self.watchdog_fed_at = None
+        self.next_watchdog_ping = 0
 
     def device_exists(self):
         try:
@@ -134,19 +233,38 @@ class Supplicant:
             return False
 
     def link_state(self):
-        """True/False from the media status, None when the device does not report one."""
-        out = subprocess.run(['/sbin/ifconfig', self.device], capture_output=True, text=True).stdout
-        match = re.search(r'^\s*status: (.+)$', out, re.M)
-        return None if match is None else match.group(1).strip() == 'active'
+        """True/False from the media status, None when unknown or the query times out."""
+        try:
+            proc = subprocess.Popen([IFCONFIG, self.device], stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, text=True)
+        except OSError as e:
+            log(syslog.LOG_WARNING, '%s: link state query failed: %s' % (self.interface, e))
+            return None
+        try:
+            out, _ = proc.communicate(timeout=LINK_QUERY_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            log(syslog.LOG_WARNING, '%s: link state query timed out after %ds' % (self.interface, LINK_QUERY_TIMEOUT))
+            _kill_and_wait(proc)
+            if proc.stdout is not None:
+                proc.stdout.close()
+            return None
+        link, self.ipv4, self.ipv6 = parse_ifconfig(out)
+        return link
 
     def start(self):
         # back off before anything can fail, a broken start must not spin
-        self.next_start = time.monotonic() + RESTART_DELAY
+        now = time.monotonic()
+        self.next_start = now + RESTART_DELAY
         self.port_authorized = False
+        self.failure_kind = None
+        self.close_probe()
+        self.stop_link_check()
+        self.stop_watchdog()
         if not self.device_exists():
             self.set_state('waiting', 'device %s does not exist' % self.device)
             return
         self.link = self.link_state()
+        self.next_link_check = now + LINK_CHECK_INTERVAL
         args = [WPA_SUPPLICANT, '-D', 'wired', '-i', self.device, '-c', self.config]
         if self.debug:
             args.append('-d')
@@ -157,27 +275,59 @@ class Supplicant:
         self.kicked()
         # the control socket shows up shortly, check() attaches without blocking the loop
         self.next_attach = 0
-        self.detached_at = time.monotonic()
+        self.detached_at = now
+        self.probe_failures = 0
 
     def kicked(self):
         """An EAPOL-Start went out (start or re-authentication), wait for the exchange."""
         self.kicked_at = time.monotonic()
         self.eap_started = False
 
+    def close_probe(self):
+        CtrlClient.close_request(self.probe_sock, self.probe_local)
+        self.probe_sock = None
+        self.probe_local = None
+
+    def stop_link_check(self):
+        if self.link_proc is not None:
+            if self.link_proc.poll() is None:
+                _kill_and_wait(self.link_proc)
+            if self.link_proc.stdout is not None:
+                self.link_proc.stdout.close()
+            self.link_proc = None
+            self.link_buf = b''
+            self.link_eof = False
+
+    def stop_watchdog(self):
+        if self.watchdog_proc is not None:
+            if self.watchdog_proc.poll() is None:
+                self.watchdog_proc.terminate()
+                try:
+                    self.watchdog_proc.wait(1)
+                except subprocess.TimeoutExpired:
+                    _kill_and_wait(self.watchdog_proc)
+            self.watchdog_proc = None
+
     def stop(self, kill=False):
         """kill: for a hung (e.g. stopped) process, which would not act on SIGTERM."""
         self.port_authorized = False
+        self.close_probe()
+        self.stop_link_check()
+        self.stop_watchdog()
         self.ctrl.close()
-        if self.proc is not None and self.proc.poll() is None:
-            if not kill:
-                self.proc.terminate()
-                try:
-                    self.proc.wait(5)
-                except subprocess.TimeoutExpired:
-                    kill = True
-            if kill:
-                self.proc.kill()
-                self.proc.wait()
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                if not kill:
+                    self.proc.terminate()
+                    try:
+                        self.proc.wait(5)
+                    except subprocess.TimeoutExpired:
+                        kill = True
+                if kill and not _kill_and_wait(self.proc, timeout=2):
+                    log(syslog.LOG_ERR, '%s: supplicant %d did not exit after SIGKILL'
+                        % (self.interface, self.proc.pid))
+            if self.proc.stdout is not None:
+                self.proc.stdout.close()
         self.proc = None
 
     def restart(self, reason, kill=False):
@@ -196,6 +346,9 @@ class Supplicant:
     def awaiting_attach(self):
         return self.proc is not None and not self.ctrl.attached
 
+    def awaiting_io(self):
+        return self.awaiting_attach() or self.probe_sock is not None or self.link_proc is not None
+
     def attach(self):
         """(Re)connect to the control interface; on_ctrl() takes the reply."""
         try:
@@ -208,6 +361,8 @@ class Supplicant:
     def on_attached(self):
         """Catch up on what was missed while detached."""
         self.detached_at = None
+        self.probe_failures = 0
+        self.next_probe = time.monotonic() + PROBE_INTERVAL
         if self.attached_before:
             log(syslog.LOG_NOTICE, '%s: control interface reattached' % self.interface)
         self.attached_before = True
@@ -222,35 +377,84 @@ class Supplicant:
     def lost(self, reason):
         """The control interface stopped answering, reattach (check() restarts a hung supplicant)."""
         log(syslog.LOG_WARNING, '%s: %s' % (self.interface, reason))
+        self.close_probe()
+        self.probe_failures = 0
         self.ctrl.close()
-        self.next_attach = time.monotonic() + ATTACH_RETRY
+        now = time.monotonic()
+        self.next_attach = now + ATTACH_RETRY
         if self.detached_at is None:
-            self.detached_at = time.monotonic()
+            self.detached_at = now
 
-    def sync_status(self):
-        """Events sent while detached are lost, take the current EAP state instead."""
-        status = parse_status(self.ctrl.command('STATUS', CTRL_TIMEOUT))
+    def apply_status(self, text):
+        status = parse_status(text)
         if status.get('suppPortStatus') == 'Unauthorized':
             self.port_authorized = False
         if status.get('EAP state') == 'SUCCESS' and status.get('suppPortStatus') == 'Authorized':
-            self.authentication_succeeded()
+            if self.link is not False:
+                self.authentication_succeeded()
         elif status.get('EAP state') == 'FAILURE':
             self.port_authorized = False
+            if self.state != 'failed' or not self.failure_kind:
+                self.failure_kind = 'rejected'
             self.set_state('failed', self.last_error or 'authentication rejected (check identity and password)')
         elif self.state == 'authenticated':
+            self.kicked()
             self.set_state('authenticating')
+
+    def sync_status(self):
+        """Events sent while detached are lost, take the current EAP state instead."""
+        self.apply_status(self.ctrl.command('STATUS', CTRL_TIMEOUT))
+
+    def start_probe(self, now):
+        self.close_probe()
+        try:
+            self.probe_sock, self.probe_local = self.ctrl.request('STATUS')
+        except OSError as e:
+            self.probe_failed(now, e)
+            return
+        self.probe_sent = now
+
+    def probe_failed(self, now, reason):
+        self.probe_failures += 1
+        if self.probe_failures >= PROBE_FAILURES:
+            self.lost('control interface not responding (%s)' % reason)
+        else:
+            self.next_probe = now + ATTACH_RETRY
+
+    def on_probe(self):
+        if self.probe_sock is None:
+            return
+        now = time.monotonic()
+        try:
+            reply = self.probe_sock.recv(16384).decode(errors='replace')
+        except BlockingIOError:
+            return
+        except OSError as e:
+            self.close_probe()
+            self.probe_failed(now, e)
+            return
+        self.close_probe()
+        if not reply or reply.startswith('FAIL'):
+            self.probe_failed(now, reply.strip() or 'empty reply')
+            return
+        self.probe_failures = 0
+        self.next_probe = now + PROBE_INTERVAL
+        self.apply_status(reply)
 
     def authentication_succeeded(self):
         """Refresh DHCP on a new authorization, preserving leases through normal re-authentication."""
         was_authenticated = self.state == 'authenticated'
         was_authorized = self.port_authorized
         self.retries = 0
+        self.failed_retries = 0
+        self.failure_kind = None
         self.set_state('authenticated', '')
         if self.state != 'authenticated':
             return  # a known link loss outranks a late success
         self.port_authorized = True
         if not was_authenticated:
             self.authenticated_at = int(time.time())
+            self.watchdog_fed_at = time.monotonic()
         if not was_authorized:
             self.dhcp_pending = True
 
@@ -269,8 +473,7 @@ class Supplicant:
                     try:
                         self.dhcp_proc.wait(2)
                     except subprocess.TimeoutExpired:
-                        self.dhcp_proc.kill()
-                        self.dhcp_proc.wait()
+                        _kill_and_wait(self.dhcp_proc)
             self.dhcp_proc = None
 
     def check_dhcp(self, now):
@@ -288,6 +491,8 @@ class Supplicant:
                 log(syslog.LOG_ERR, '%s: DHCP refresh failed (%s), retrying' % (self.interface, result))
                 self.dhcp_pending = True
                 self.next_dhcp = max(self.next_dhcp, now + RESTART_DELAY)
+            else:
+                self.next_link_check = min(self.next_link_check, now)
         if not self.dhcp_pending or self.state != 'authenticated' or self.link is False or now < self.next_dhcp:
             return
         # Consume only this request: another success while the helper runs queues
@@ -345,12 +550,31 @@ class Supplicant:
             self.retries += 1
             self.reauthenticate(reason)
 
+    def failed_retry_delay(self):
+        return min(FAILED_RETRY_BASE * (2 ** self.failed_retries), FAILED_RETRY_MAX)
+
+    def retry_failed(self, now, reason):
+        """Retry a transient timeout failure after backoff unless it already recovered."""
+        try:
+            self.sync_status()
+        except OSError as e:
+            self.lost('status request failed: %s' % e)
+            return
+        if self.state == 'failed' and self.failure_kind == 'timeout':
+            self.failed_retries += 1
+            self.next_failed_retry = now + self.failed_retry_delay()
+            self.reauthenticate(reason)
+
     def fds(self):
         result = []
         if self.proc is not None:
             result.append(self.proc.stdout)
         if self.ctrl.sock is not None:
             result.append(self.ctrl.sock)
+        if self.probe_sock is not None:
+            result.append(self.probe_sock)
+        if self.link_proc is not None and self.link_proc.stdout is not None and not self.link_eof:
+            result.append(self.link_proc.stdout)
         return result
 
     def on_output(self):
@@ -363,12 +587,136 @@ class Supplicant:
                         line = '%s: %s' % (self.device, line)
                     log(syslog.LOG_INFO, line)
 
+    def on_link_output(self):
+        if self.link_proc is None or self.link_proc.stdout is None:
+            return
+        data = self.link_proc.stdout.read()
+        if data is None:
+            return
+        if data == b'':
+            self.link_eof = True
+        else:
+            self.link_buf += data
+
+    def check_link(self, now):
+        """Low-frequency non-blocking link/IP check; returns True if the cached link disagreed."""
+        if self.link_proc is not None:
+            self.on_link_output()
+            result = self.link_proc.poll()
+            if result is None:
+                if now - self.link_started >= LINK_QUERY_TIMEOUT:
+                    log(syslog.LOG_WARNING, '%s: periodic link query timed out after %ds'
+                        % (self.interface, LINK_QUERY_TIMEOUT))
+                    self.stop_link_check()
+                    self.next_link_check = now + LINK_CHECK_INTERVAL
+                return False
+            self.on_link_output()
+            out = self.link_buf.decode(errors='replace')
+            self.stop_link_check()
+            self.next_link_check = now + LINK_CHECK_INTERVAL
+            if result != 0:
+                return False
+            old_ip = (self.ipv4, self.ipv6)
+            up, self.ipv4, self.ipv6 = parse_ifconfig(out)
+            if self.watchdog_timeout and (self.ipv4, self.ipv6) != old_ip and (self.ipv4 or self.ipv6):
+                self.next_watchdog_ping = min(self.next_watchdog_ping, now)
+            if up is None:
+                return False
+            mismatch = self.link is not None and up != self.link
+            if up != self.link:
+                if mismatch:
+                    log(syslog.LOG_WARNING, '%s: link state mismatch (cached %s, actual %s)'
+                        % (self.interface, self.link, up))
+                self.on_link(up)
+            return mismatch
+        if self.proc is None or now < self.next_link_check:
+            return False
+        self.next_link_check = now + LINK_CHECK_INTERVAL
+        try:
+            self.link_proc = subprocess.Popen([IFCONFIG, self.device], stdout=subprocess.PIPE,
+                                              stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+            os.set_blocking(self.link_proc.stdout.fileno(), False)
+        except OSError as e:
+            log(syslog.LOG_WARNING, '%s: cannot start link query: %s' % (self.interface, e))
+            self.stop_link_check()
+            return False
+        self.link_buf = b''
+        self.link_eof = False
+        self.link_started = now
+        return False
+
+    def watchdog_command(self):
+        """Build a ping command bound to this interface when it owns an IP address.
+        Returns None when the interface expects an IP of that family but has none yet."""
+        if self.watchdog_ip is None:
+            return None
+        if self.watchdog_ip.version == 4:
+            if self.ipv4:
+                return [PING, '-4', '-n', '-c', '1', '-t', '2', '-S', self.ipv4, self.watchdog_target]
+            if self.has_ipv4:
+                return None
+            return [PING, '-4', '-n', '-c', '1', '-t', '2', self.watchdog_target]
+        if self.watchdog_ip.is_link_local:
+            return [PING, '-6', '-n', '-c', '1', '-t', '2', '-I', self.device, self.watchdog_target]
+        if self.ipv6:
+            return [PING, '-6', '-n', '-c', '1', '-t', '2', '-S', self.ipv6, self.watchdog_target]
+        if self.has_ipv6:
+            return None
+        return [PING, '-6', '-n', '-c', '1', '-t', '2', self.watchdog_target]
+
+    def check_watchdog(self, now):
+        """Feed the connectivity watchdog by pinging watchdog_target; re-authenticate if
+        unfed for watchdog_timeout seconds."""
+        if not self.watchdog_timeout:
+            return
+        if self.watchdog_proc is not None:
+            result = self.watchdog_proc.poll()
+            if result is None:
+                if now - self.watchdog_started < WATCHDOG_PING_TIMEOUT:
+                    return
+                self.stop_watchdog()
+                result = -1
+            else:
+                self.watchdog_proc = None
+            if result == 0:
+                self.watchdog_fed_at = now
+        permanent_failure = self.state == 'failed' and self.failure_kind in ('cert', 'credentials')
+        if self.proc is None or self.link is False or self.state not in ('authenticated', 'failed') or permanent_failure:
+            self.watchdog_fed_at = now
+            return
+        if self.watchdog_fed_at is None:
+            self.watchdog_fed_at = now
+        if now - self.watchdog_fed_at >= self.watchdog_timeout:
+            log(syslog.LOG_WARNING, '%s: watchdog timed out (%ds without reaching %s), re-authenticating'
+                % (self.interface, self.watchdog_timeout, self.watchdog_target))
+            self.watchdog_fed_at = now
+            self.next_watchdog_ping = now + self.watchdog_interval
+            self.port_authorized = False
+            self.retries = 0
+            self.failed_retries = 0
+            self.failure_kind = None
+            self.reauthenticate('watchdog timeout')
+            return
+        if self.watchdog_proc is None and now >= self.next_watchdog_ping:
+            self.next_watchdog_ping = now + self.watchdog_interval
+            cmd = self.watchdog_command()
+            if cmd is None:
+                return
+            try:
+                self.watchdog_proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError as e:
+                log(syslog.LOG_ERR, '%s: cannot start watchdog ping: %s' % (self.interface, e))
+                return
+            self.watchdog_started = now
+
     def on_ctrl(self):
         try:
             # on_attached() may restart the supplicant, which closes the socket
             while self.ctrl.sock is not None:
                 msg = self.ctrl.sock.recv(4096).decode(errors='replace')
                 if self.ctrl.attached:
+                    self.probe_failures = 0
                     self.on_event(msg)
                 elif msg.startswith('OK'):
                     self.ctrl.attached = True
@@ -389,6 +737,7 @@ class Supplicant:
         if event == 'CTRL-EVENT-EAP-STARTED':
             # also the start of an exchange the authenticator began (periodic re-authentication),
             # time it from here and not from whatever was kicked last
+            self.failure_kind = None
             self.kicked_at = time.monotonic()
             self.eap_started = True
             self.set_state('authenticating')
@@ -399,13 +748,19 @@ class Supplicant:
             self.port_authorized = False
             if self.state != 'failed' or not self.last_error:
                 self.last_error = 'authentication rejected (check identity and password)'
+            if self.state != 'failed' or not self.failure_kind:
+                self.failure_kind = 'rejected'
             self.set_state('failed')
             log(syslog.LOG_ERR, '%s: authentication failed: %s' % (self.interface, self.last_error))
         elif event == 'CTRL-EVENT-EAP-TLS-CERT-ERROR':
+            self.port_authorized = False
+            self.failure_kind = 'cert'
             err = re.search(r"err='([^']*)'", args)
             self.set_state('failed', 'server certificate rejected: %s' % (err.group(1) if err else args))
         elif event == 'CTRL-EVENT-EAP-TIMEOUT-FAILURE' or event == 'CTRL-EVENT-EAP-TIMEOUT-FAILURE2':
             self.port_authorized = False
+            self.failure_kind = 'timeout'
+            self.next_failed_retry = time.monotonic() + self.failed_retry_delay()
             self.set_state('failed', 'authentication timed out')
         elif event == 'CTRL-EVENT-DISCONNECTED':
             self.port_authorized = False
@@ -413,6 +768,8 @@ class Supplicant:
             self.set_state('authenticating')
         elif event.startswith('CTRL-REQ-'):
             # the supplicant waits for interactive input that will never come
+            self.port_authorized = False
+            self.failure_kind = 'credentials'
             field = event[len('CTRL-REQ-'):].split('-')[0].lower()
             self.set_state('failed', 'credentials incomplete: %s missing' % field)
             log(syslog.LOG_ERR, '%s: %s' % (self.interface, self.last_error))
@@ -421,6 +778,9 @@ class Supplicant:
         if up and self.link is False:
             self.link = True
             self.retries = 0
+            self.failed_retries = 0
+            self.failure_kind = None
+            self.watchdog_fed_at = time.monotonic()
             self.set_state('authenticating')
             self.reauthenticate('link up')
         elif not up and self.link is not False:
@@ -437,6 +797,7 @@ class Supplicant:
         if self.proc is None:
             return  # start() reads the link state itself
         up = self.link_state()
+        self.next_link_check = time.monotonic() + LINK_CHECK_INTERVAL
         if up is None:
             return
         if not up or self.link is False:
@@ -446,12 +807,17 @@ class Supplicant:
             self.reauthenticate('link events may have been missed')
 
     def check(self, now):
-        """Restart an exited supplicant, reattach a lost control interface, retry a
-        pending re-authentication (now: monotonic)."""
+        """Restart an exited supplicant, reattach a lost control interface, probe health,
+        and retry stalled or timed-out authentication (now: monotonic)."""
         if self.proc is not None and self.proc.poll() is not None:
             self.on_output()
             log(syslog.LOG_ERR, '%s: supplicant exited with %d' % (self.interface, self.proc.returncode))
             self.ctrl.close()
+            self.close_probe()
+            self.stop_link_check()
+            self.stop_watchdog()
+            if self.proc.stdout is not None:
+                self.proc.stdout.close()
             self.proc = None
             self.port_authorized = False
             self.set_state('stopped', 'supplicant exited unexpectedly')
@@ -459,7 +825,8 @@ class Supplicant:
         if self.proc is None:
             if now >= self.next_start:
                 self.start()
-        elif not self.ctrl.attached:
+            return
+        if not self.ctrl.attached:
             if now - self.detached_at >= HUNG_TIMEOUT:
                 self.restart('not responding for %ds' % HUNG_TIMEOUT, kill=True)
             elif self.ctrl.sock is None:
@@ -468,7 +835,13 @@ class Supplicant:
             elif now - self.attach_sent >= ATTACH_TIMEOUT:
                 self.ctrl.close()
                 self.next_attach = now + ATTACH_RETRY
-        elif self.reauth_pending and now >= self.next_reauth:
+            return
+        if self.probe_sock is not None and now - self.probe_sent >= PROBE_TIMEOUT:
+            self.close_probe()
+            self.probe_failed(now, 'timed out')
+            if not self.ctrl.attached:
+                return
+        if self.reauth_pending and now >= self.next_reauth:
             self.reauthenticate(self.reauth_pending)
         elif self.state == 'authenticating' and self.link is not False:
             scale = min(2 ** self.retries, EAP_TIMEOUT_SCALE)
@@ -476,6 +849,11 @@ class Supplicant:
                 self.retry('no answer to EAPOL-Start')
             elif now - self.kicked_at >= EAP_RESULT_TIMEOUT * scale:
                 self.retry('EAP exchange stalled')
+        elif self.state == 'failed' and self.failure_kind == 'timeout' and self.link is not False:
+            if now >= self.next_failed_retry:
+                self.retry_failed(now, 'authentication timed out')
+        if self.proc is not None and self.ctrl.attached and self.probe_sock is None and now >= self.next_probe:
+            self.start_probe(now)
 
     def status(self):
         return {
@@ -502,10 +880,15 @@ class Daemon:
         self.status_error = None
         self.next_monitor = 0
         self.monitor_started = False
+        self.monitor_suspect_at = None
+        self.heartbeat = time.monotonic()
+        self.watchdog_stop = threading.Event()
+        self.watchdog_thread = None
 
     def start_monitor(self):
         """(Re)start following link state; after a gap the cached link states are resynced."""
         self.next_monitor = time.monotonic() + RESTART_DELAY
+        self.monitor_suspect_at = None
         try:
             self.monitor = subprocess.Popen(['/sbin/route', '-n', 'monitor'], stdout=subprocess.PIPE,
                                             stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -520,15 +903,34 @@ class Daemon:
                 guarded(sup, sup.resync_link)
         self.monitor_started = True
 
+    def stop_monitor(self, kill=False):
+        if self.monitor is not None:
+            if self.monitor.poll() is None:
+                if not kill:
+                    self.monitor.terminate()
+                    try:
+                        self.monitor.wait(2)
+                    except subprocess.TimeoutExpired:
+                        kill = True
+                if kill:
+                    _kill_and_wait(self.monitor)
+            if self.monitor.stdout is not None:
+                self.monitor.stdout.close()
+            self.monitor = None
+
     def drop_monitor(self):
         """Reap an exited monitor; its pipe would keep select() returning."""
         if self.monitor is not None and self.monitor.poll() is not None:
-            self.monitor.stdout.close()
+            if self.monitor.stdout is not None:
+                self.monitor.stdout.close()
             self.monitor = None
 
     def on_monitor(self):
         data = self.monitor.stdout.read()
-        if not data:
+        if data is None:
+            return
+        if data == b'':
+            self.stop_monitor(kill=True)
             return
         self.monitor_buf += data
         *lines, self.monitor_buf = self.monitor_buf.split(b'\n')
@@ -539,6 +941,7 @@ class Daemon:
             device, _admin, oper = match.groups()
             sup = self.supplicants.get(device)
             if sup is not None:
+                self.monitor_suspect_at = None
                 guarded(sup, sup.on_link, oper == 'UP')
 
     def start_control(self):
@@ -550,14 +953,16 @@ class Daemon:
         self.control.setblocking(False)
 
     def on_control(self):
-        """'REAUTHENTICATE <interface>' from ctl.py, answered with OK or 'failed: <reason>'."""
+        """'PING' or 'REAUTHENTICATE <interface>' from ctl.py."""
         try:
             data, addr = self.control.recvfrom(4096)
         except OSError:
             return
         cmd, _sep, interface = data.decode(errors='replace').strip().partition(' ')
         sup = next((s for s in self.supplicants.values() if s.interface == interface), None)
-        if cmd != 'REAUTHENTICATE':
+        if cmd == 'PING':
+            reply = 'PONG'
+        elif cmd != 'REAUTHENTICATE':
             reply = 'unknown command'
         elif sup is None:
             reply = 'unknown interface'
@@ -565,6 +970,8 @@ class Daemon:
             reply = 'failed: link is down, authentication starts when it comes back'
         else:
             sup.retries = 0
+            sup.failed_retries = 0
+            sup.failure_kind = None
             error = guarded(sup, sup.reauthenticate, 'requested')
             reply = 'OK' if error == '' else 'failed: %s' % (error or 'internal error, see the log')
         if addr:
@@ -592,34 +999,74 @@ class Daemon:
                 self.status_error = None
             self.last_status = status
 
+    def watchdog_check(self, now):
+        """Return True when the shared event loop has stalled past LOOP_WATCHDOG_TIMEOUT."""
+        return now - self.heartbeat >= LOOP_WATCHDOG_TIMEOUT
+
+    def _watchdog_abort(self):
+        """Kill managed child processes and abort so FreeBSD daemon(8) restarts us cleanly."""
+        try:
+            log(syslog.LOG_CRIT, 'event loop stalled for %ds, aborting for supervisor restart' % LOOP_WATCHDOG_TIMEOUT)
+        except Exception:
+            pass
+        pids = []
+        if self.monitor is not None and self.monitor.poll() is None:
+            pids.append(self.monitor.pid)
+        for sup in list(self.supplicants.values()):
+            for proc in (sup.proc, sup.link_proc, sup.watchdog_proc):
+                if proc is not None and proc.poll() is None:
+                    pids.append(proc.pid)
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        for path in (DAEMON_SOCK, STATUS_FILE):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        os._exit(1)
+
+    def _watchdog_loop(self):
+        while not self.watchdog_stop.wait(LOOP_WATCHDOG_INTERVAL):
+            if self.watchdog_check(time.monotonic()):
+                self._watchdog_abort()
+
     def stop(self, *_args):
         self.running = False
 
     def run(self):
         signal.signal(signal.SIGTERM, self.stop)
         signal.signal(signal.SIGINT, self.stop)
+        self.heartbeat = time.monotonic()
+        self.watchdog_thread = threading.Thread(target=self._watchdog_loop, name='watchdog', daemon=True)
+        self.watchdog_thread.start()
         try:
             # before the supplicants read their link state, so no change falls in between
             self.start_monitor()
             self.start_control()
             for sup in self.supplicants.values():
+                self.heartbeat = time.monotonic()
                 guarded(sup, sup.start)
             self.loop()
         finally:
+            self.watchdog_stop.set()
             # never leave supplicants behind: a restarted daemon would race them for the device
             for sup in self.supplicants.values():
                 guarded(sup, sup.stop)
                 guarded(sup, sup.stop_dhcp)
-            if self.monitor is not None:
-                self.monitor.terminate()
+            self.stop_monitor()
             if self.control is not None:
                 self.control.close()
-                os.unlink(DAEMON_SOCK)
+                if os.path.exists(DAEMON_SOCK):
+                    os.unlink(DAEMON_SOCK)
             if os.path.exists(STATUS_FILE):
                 os.unlink(STATUS_FILE)
 
     def loop(self):
         while self.running:
+            self.heartbeat = time.monotonic()
             self.drop_monitor()
             if self.monitor is None and time.monotonic() >= self.next_monitor:
                 self.start_monitor()
@@ -629,30 +1076,44 @@ class Daemon:
             for sup in self.supplicants.values():
                 for fd in sup.fds():
                     fds[fd] = sup
-            # poll briefly while a freshly started supplicant has no control interface yet
-            timeout = 0.2 if any(s.awaiting_attach() for s in self.supplicants.values()) else 2
+            # poll briefly while a control attach, status probe, or link query is in flight
+            timeout = 0.2 if any(s.awaiting_io() for s in self.supplicants.values()) else 2
             try:
                 readable, _, _ = select.select(list(fds), [], [], timeout)
             except InterruptedError:
                 continue
+            self.heartbeat = time.monotonic()
             for fd in readable:
                 sup = fds[fd]
                 if fd is self.control:
                     self.on_control()
                 elif sup is None:
-                    try:
-                        self.on_monitor()
-                    except OSError as e:
-                        log(syslog.LOG_ERR, 'link monitor failed: %s' % e)
-                        self.monitor.kill()
+                    if self.monitor is not None and fd is self.monitor.stdout:
+                        try:
+                            self.on_monitor()
+                        except OSError as e:
+                            log(syslog.LOG_ERR, 'link monitor failed: %s' % e)
+                            self.stop_monitor(kill=True)
                 elif sup.proc is not None and fd is sup.proc.stdout:
                     guarded(sup, sup.on_output)
-                else:
+                elif sup.probe_sock is not None and fd is sup.probe_sock:
+                    guarded(sup, sup.on_probe)
+                elif sup.link_proc is not None and fd is sup.link_proc.stdout:
+                    guarded(sup, sup.on_link_output)
+                elif sup.ctrl.sock is not None and fd is sup.ctrl.sock:
                     guarded(sup, sup.on_ctrl)
             now = time.monotonic()
             for sup in self.supplicants.values():
                 guarded(sup, sup.check, now)
+                if guarded(sup, sup.check_link, now) and self.monitor is not None and self.monitor_suspect_at is None:
+                    self.monitor_suspect_at = now
                 guarded(sup, sup.check_dhcp, now)
+                guarded(sup, sup.check_watchdog, now)
+            if self.monitor is not None and self.monitor_suspect_at is not None and now - self.monitor_suspect_at >= MONITOR_GRACE:
+                log(syslog.LOG_ERR, 'link monitor missed a link change, restarting')
+                self.stop_monitor(kill=True)
+                self.monitor_suspect_at = None
+                self.next_monitor = 0
             self.write_status()
 
 

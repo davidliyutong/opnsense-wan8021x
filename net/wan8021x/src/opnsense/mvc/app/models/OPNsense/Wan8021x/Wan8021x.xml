@@ -73,6 +73,18 @@
                         <v2 value="2">2 (802.1X-2004)</v2>
                     </OptionValues>
                 </eapol_version>
+                <watchdog_target type="NetworkField">
+                    <NetMaskAllowed>N</NetMaskAllowed>
+                    <WildcardEnabled>N</WildcardEnabled>
+                    <ValidationMessage>Enter a valid IPv4 or IPv6 address to ping.</ValidationMessage>
+                </watchdog_target>
+                <watchdog_timeout type="IntegerField">
+                    <Default>3600</Default>
+                    <MinimumValue>15</MinimumValue>
+                    <MaximumValue>86400</MaximumValue>
+                    <Required>Y</Required>
+                    <ValidationMessage>Enter a watchdog timeout between 15 and 86400 seconds.</ValidationMessage>
+                </watchdog_timeout>
                 <description type="DescriptionField"/>
             </supplicant>
         </supplicants>

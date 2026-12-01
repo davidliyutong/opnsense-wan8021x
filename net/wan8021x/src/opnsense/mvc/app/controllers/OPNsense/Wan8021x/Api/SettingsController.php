@@ -45,6 +45,7 @@ class SettingsController extends ApiMutableModelControllerBase
         $fields = [
             'enabled', 'interface', 'description', 'eap_method', 'phase2', 'identity',
             'anonymous_identity', 'ca', 'domain_match', 'eapol_version',
+            'watchdog_target', 'watchdog_timeout',
         ];
         $result = $this->searchBase('supplicants.supplicant', $fields);
         foreach ($result['rows'] as &$row) {

@@ -158,12 +158,17 @@ if ($mdl->general->enabled->isEqual('1')) {
         );
         write_file("{$device}.conf", implode("\n", $lines));
 
+        $ifcfg = config_read_array('interfaces', $ifname, false);
         $index[] = [
             'uuid' => $uuid,
             'interface' => $ifname,
             'description' => $sup->description->getValue(),
             'device' => $device,
             'config' => CONF_DIR . "/{$device}.conf",
+            'watchdog_target' => $sup->watchdog_target->getValue(),
+            'watchdog_timeout' => (int)$sup->watchdog_timeout->getValue(),
+            'has_ipv4' => !empty($ifcfg['ipaddr']) && $ifcfg['ipaddr'] !== 'none',
+            'has_ipv6' => !empty($ifcfg['ipaddrv6']) && $ifcfg['ipaddrv6'] !== 'none',
         ];
     }
 }
